@@ -3175,6 +3175,21 @@ fn deploy_inno_extract(
 const INNO_EXTRACT_HOOK: &str =
     r#"Expand-InnoArchive -Path "$dir\$fname" -DestinationPath "$dir" -Removal"#;
 
+/// Build the `Expand-InnoArchive` hook line for the automatic `innosetup: true`
+/// path. An `extract_dir` is forwarded to innounp's component selector via
+/// `-ExtractDir`; a value like `{code_GetDestDir}` selects the directory the
+/// installer's `[Code]` section computes instead of the default `{app}`.
+fn inno_extract_hook(extract_dir: &str) -> String {
+    if extract_dir.is_empty() {
+        INNO_EXTRACT_HOOK.to_string()
+    } else {
+        format!(
+            r#"Expand-InnoArchive -Path "$dir\$fname" -DestinationPath "$dir" -ExtractDir {} -Removal"#,
+            ps_single_quoted(extract_dir)
+        )
+    }
+}
+
 /// Run [`INNO_EXTRACT_HOOK`] through the normal hook runner.
 ///
 /// Reusing [`HookScriptEnv`] means `$dir`, `$fname`, `$persist_dir` and the
@@ -3194,10 +3209,37 @@ fn run_inno_extraction(
         .as_ref()
         .map(|m| m.version.clone())
         .unwrap_or_default();
-    let hooks = vec![INNO_EXTRACT_HOOK.to_string()];
+    // Scoop passes `extract_dir` to `Expand-InnoArchive -ExtractDir`, where a
+    // value beginning with `{` selects an Inno Setup code constant (e.g.
+    // `{code_GetDestDir}`) through innounp's `-c` switch instead of the default
+    // `{app}` component. Antigravity IDE is one such installer: its payload
+    // lives under the directory `GetDestDir` computes at install time, so
+    // unpacking the default `{app}` leaves only `appx/`, `data/`, `tools/` and
+    // the declared `bin\antigravity-ide.cmd` is missing.
+    let extract_dir = st
+        .manifest
+        .as_ref()
+        .map(|m| m.get_extract_dir_for_install(&st.install_arch))
+        .unwrap_or_default();
+    // innounp extracts into `$dir`, so an installer whose own filename matches
+    // a payload file (Antigravity IDE.exe vs {code_GetDestDir}\Antigravity
+    // IDE.exe) collides with the installer still sitting in `$dir`, and
+    // innounp's `MoveFile` fails with ERROR_ALREADY_EXISTS (exit code 3).
+    // Rename the installer out of the way first; the hook's `-Removal`
+    // deletes it afterwards.
+    let renamed_name = format!("{download_name}.installer");
+    let renamed_path = install_dir.join(&renamed_name);
+    std::fs::rename(install_dir.join(download_name), &renamed_path).map_err(|err| {
+        phase_error(
+            &format!("rename {download_name}"),
+            err,
+            "Reinstall the package or try a different mirror",
+        )
+    })?;
+    let hooks = vec![inno_extract_hook(&extract_dir)];
     let env = HookScriptEnv {
         install_dir,
-        download_name,
+        download_name: &renamed_name,
         version: &version,
         app: &st.pkg_name,
         bucket: &crate::catalog::package_bucket_name(&st.pkg_ref),
@@ -8144,6 +8186,21 @@ mod tests {
             "no 7-Zip helper for a package that only unpacks an Inno installer"
         );
         assert!(!script.contains("function Expand-DarkArchive"));
+    }
+
+    /// `extract_dir` must reach innounp's `-c` switch, not be flattened as a
+    /// literal directory afterwards. A `{...}` value (e.g. `{code_GetDestDir}`)
+    /// selects the directory the installer's `[Code]` section computes.
+    #[test]
+    fn inno_extract_hook_forwards_extract_dir() {
+        assert_eq!(inno_extract_hook(""), INNO_EXTRACT_HOOK);
+
+        let with_dir = inno_extract_hook("{code_GetDestDir}");
+        assert!(
+            with_dir.contains("-ExtractDir '{code_GetDestDir}'"),
+            "hook must forward extract_dir: {with_dir}"
+        );
+        assert!(!with_dir.contains("-ExtractDir ''''"), "{with_dir}");
     }
 
     /// A resolved `innounp.exe` is used as-is: the inno route must not hit the
