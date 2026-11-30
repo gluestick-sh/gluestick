@@ -2446,9 +2446,10 @@ pub fn running_exes_in(dir: &std::path::Path) -> Vec<String> {
     collect_exe_names(dir, 0, &mut names);
     names.sort();
     names.dedup();
+    let running = running_image_names();
     names
         .into_iter()
-        .filter(|name| exe_is_running(name))
+        .filter(|name| running.contains(&name.to_lowercase()))
         .collect()
 }
 
@@ -2457,9 +2458,9 @@ pub fn running_exes_in(dir: &std::path::Path) -> Vec<String> {
 /// intentionally ignored: the subsequent removal reports its own error.
 pub fn kill_exes(names: &[String]) {
     for name in names {
-        let output = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/IM", name])
-            .output();
+        let mut command = std::process::Command::new("taskkill");
+        crate::procutil::hide_window(&mut command);
+        let output = command.args(["/F", "/T", "/IM", name]).output();
         // A best-effort kill: the caller re-checks and reports removal errors.
         drop(output);
     }
@@ -2494,18 +2495,34 @@ fn collect_exe_names(dir: &std::path::Path, depth: usize, out: &mut Vec<String>)
     }
 }
 
-/// Whether a process with the given image name is currently running, via
-/// `tasklist`. The name is matched case-insensitively by `tasklist`.
-fn exe_is_running(name: &str) -> bool {
-    let output = match std::process::Command::new("tasklist")
-        .args(["/FI", &format!("IMAGENAME eq {name}"), "/NH"])
-        .output()
-    {
+/// All currently running process image names (lowercase, de-duplicated), from
+/// a single `tasklist` call. Fetching the whole list once is far cheaper than
+/// spawning one `tasklist` per executable for Electron-style packages that ship
+/// dozens of `.exe` files, and `hide_window` keeps the call invisible.
+fn running_image_names() -> std::collections::BTreeSet<String> {
+    let mut command = std::process::Command::new("tasklist");
+    crate::procutil::hide_window(&mut command);
+    let output = match command.args(["/FO", "CSV", "/NH"]).output() {
         Ok(o) => o,
-        Err(_) => return false,
+        Err(_) => return std::collections::BTreeSet::new(),
     };
-    let text = String::from_utf8_lossy(&output.stdout).to_lowercase();
-    text.contains(&name.to_lowercase())
+    parse_tasklist_csv(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Extract the image-name column from `tasklist /FO CSV /NH` output. A row is
+/// `"image.exe","pid","session","session#","mem"`; the first field is lowercased
+/// and de-duplicated, matching the case-insensitive check the caller wants.
+fn parse_tasklist_csv(output: &str) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for line in output.lines() {
+        if let Some(first) = line.split(',').next() {
+            let name = first.trim().trim_matches('"').to_lowercase();
+            if !name.is_empty() {
+                names.insert(name);
+            }
+        }
+    }
+    names
 }
 
 impl std::fmt::Debug for Engine {
@@ -3438,6 +3455,23 @@ fn quote_cmd_token(path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+
+    #[test]
+    fn parse_tasklist_csv_extracts_lowercased_image_names() {
+        let names = parse_tasklist_csv(
+            "\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"
+             \"smss.exe\",\"736\",\"Services\",\"0\",\"1,580 K\"
+             \"csrss.exe\",\"736\",\"Services\",\"0\",\"7,112 K\"
+             \"SmSs.ExE\",\"999\",\"Console\",\"1\",\"1 K\"
+",
+        );
+        assert!(names.contains("smss.exe"));
+        assert!(names.contains("csrss.exe"));
+        assert!(names.contains("system idle process"));
+        // De-duplicated after lowercasing.
+        assert_eq!(names.iter().filter(|n| n.as_str() == "smss.exe").count(), 1);
+        assert_eq!(names.len(), 3);
+    }
 
     #[test]
     fn engine_new_opens_services() {
