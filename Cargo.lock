@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "gluestick-cli"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "clap",
  "gluestick-core",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "gluestick-core"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "crc32fast",
  "http",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "gluestick-shim"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "serde",
  "serde_json",
